@@ -387,7 +387,7 @@ change per plugin in `bar.toml` (`[plugins."<id>".limits]`):
 ## The index
 
 `nyx plugin search` and `nyx plugin add NAME` use
-[nyxos-project/nyx-plugin-index](https://github.com/nyxos-project/nyx-plugin-index):
+[design-nexus/nyx-plugin-index](https://github.com/design-nexus/nyx-plugin-index):
 each entry pins a plugin's repo to a commit (and its artifacts to their hashes). Add
 yours with a pull request there. Plugins outside the index install from their URL.
 

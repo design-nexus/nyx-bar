@@ -305,7 +305,7 @@ Prompts use `gum` when it's installed and plain prompts otherwise. `--yes` skips
   - `check PATH` validates the manifest, needs, permissions and artifacts, and does a short sandboxed protocol run.
   - `pack PATH` builds the `[artifacts]` archive and prints its hash.
 
-**Plugin index**, in `nyxos-project/nyx-plugin-index`:
+**Plugin index**, in `design-nexus/nyx-plugin-index`:
 
 - `index.toml` entries give the ID, name, description, kinds, repo, tag, pinned commit, artifact hashes, author, licence and `reviewed`.
 - The index is cached for a day in `~/.cache/nyx/plugin-index.toml`; `--refresh` downloads it again.
@@ -379,7 +379,7 @@ All of these are trusted: no sandbox, with limits from their manifests.
 ## NyxOS VM
 
 - Coordinate with the other session first: `nyx-packages` has uncommitted work. Wait for a clean tree, or hand these steps over.
-- Ask Ken before creating `design-nexus/nyx-bar` and `nyxos-project/nyx-plugin-index` on GitHub and pushing.
+- Ask Ken before creating `design-nexus/nyx-bar` and `design-nexus/nyx-plugin-index` on GitHub and pushing.
 - In `nyx-packages`, add `pkgs/nyx-bar.nix` and a `nyx.bar.enable` module:
   - `nyx-bar` and `nyx-plugin` go in `bin/`, with `git`, `bubblewrap` and `xdg-dbus-proxy` on their `PATH`;
   - the plugins go in `share/nyx/plugins/`, with `wpctl`, `pactl` and `nyx-weather` wrapped in;
