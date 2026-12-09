@@ -98,9 +98,21 @@ Item {
         radius_: (it.rs["border-radius"] !== undefined ? it.rs["border-radius"] : 7) + 2
     }
 
+    readonly property bool isCustomQml: !!(entry && entry.qmlSource)
+    readonly property var barApi: ({
+        foreground: Style.text,
+        background: Style.panel,
+        accent: Style.accent,
+        urgent: Style.urgent || "#f38ba8",
+        fontFamily: Style.fontMono || Style.fontSans || "monospace",
+        position: "top",
+        vertical: false,
+        barSize: win.bar.height
+    })
+
     visible: shownOnBar
     width: visible ? implicitWidth : 0
-    implicitWidth: Math.max(rs["min-width"] || 0, view.implicitWidth) + pad[1] + pad[3] + mar[1] + mar[3]
+    implicitWidth: Math.max(rs["min-width"] || 0, isCustomQml ? qmlLoader.implicitWidth : view.implicitWidth) + pad[1] + pad[3] + mar[1] + mar[3]
     implicitHeight: grouped ? win.size.group : win.size.item
 
     Rectangle {
@@ -116,8 +128,23 @@ Item {
         }
     }
 
+    Loader {
+        id: qmlLoader
+        active: it.isCustomQml
+        visible: it.isCustomQml
+        x: it.mar[3] + it.pad[3]
+        anchors.verticalCenter: parent.verticalCenter
+        source: it.isCustomQml ? it.entry.qmlSource : ""
+        onLoaded: if (item) {
+            if ("bar" in item) item.bar = it.barApi;
+            if ("moduleName" in item) item.moduleName = it.itemId;
+            if ("settings" in item) item.settings = it.entry.settings || ({});
+        }
+    }
+
     PluginView {
         id: view
+        visible: !it.isCustomQml
         x: it.mar[3] + it.pad[3]
         anchors.verticalCenter: parent.verticalCenter
         view: it.shownView
@@ -156,8 +183,39 @@ Item {
         z: -1
         anchors.fill: parent
         acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
-        cursorShape: Qt.PointingHandCursor
-        onClicked: m => it.click(m.button === Qt.RightButton ? 3 : m.button === Qt.MiddleButton ? 2 : 1)
+        cursorShape: win.dragKey === it.key ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+        property real pressX: 0
+        property bool dragging: false
+        onPressed: m => {
+            if (m.button === Qt.LeftButton) {
+                pressX = m.x;
+                dragging = false;
+            }
+        }
+        onPositionChanged: m => {
+            if ((m.buttons & Qt.LeftButton) && (dragging || Math.abs(m.x - pressX) > 10)) {
+                if (!dragging) {
+                    dragging = true;
+                    win.beginDrag(it.key);
+                }
+                const pt = mapToItem(win.sectionsContainer, m.x, m.y);
+                win.updateDrag(pt.x);
+            }
+        }
+        onReleased: m => {
+            if (dragging) {
+                dragging = false;
+                win.finishDrag();
+            } else {
+                it.click(m.button === Qt.RightButton ? 3 : m.button === Qt.MiddleButton ? 2 : 1);
+            }
+        }
+        onCanceled: {
+            if (dragging) {
+                dragging = false;
+                win.cancelDrag();
+            }
+        }
         // Whole wheel steps (120), as GTK sends them: a touchpad's stream of small
         // deltas doesn't turn into a step for each.
         property real wheel: 0

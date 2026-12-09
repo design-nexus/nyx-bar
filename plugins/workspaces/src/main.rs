@@ -130,7 +130,7 @@ fn one(look: Look, n: i64, id: i64, state: &str, wins: &[(String, String)]) -> N
             hbox(c).spacing(4).class("ws-apps")
         }
     };
-    node.class("ws").class(state).id(&format!("ws-{id}")).action(&id.to_string()).tooltip(&tooltip(n, wins))
+    node.class("ws").class(state).id(format!("ws-{id}")).action(&id.to_string()).tooltip(&tooltip(n, wins))
 }
 
 /// For screenshots on a virtual monitor whose workspace is outside 1 to 10: the
@@ -169,7 +169,7 @@ fn draw(plugin: &Plugin<Arc<Desktop>>, d: &Desktop, count: i64, look: Look) {
             Look::Numbers | Look::Underline => 0,
             _ => 2,
         };
-        plugin.item(item(ITEM).monitor(&m.name).view(hbox(nodes).spacing(spacing).class(&format!("look-{look:?}").to_lowercase())).tooltip("Workspaces · scroll to move along"));
+        plugin.item(item(ITEM).monitor(&m.name).view(hbox(nodes).spacing(spacing).class(format!("look-{look:?}").to_lowercase())).tooltip("Workspaces · scroll to move along"));
     }
 }
 

@@ -62,7 +62,7 @@ struct Bar {
     connector: String,
     gmon: gdk::Monitor,
     window: gtk::Window,
-    boxes: [gtk::Box; 3],
+    boxes: [gtk::Box; 5],
     widgets: RefCell<HashMap<(String, String), Rc<ItemWidget>>>,
     hidden: Cell<bool>,
 }
@@ -772,15 +772,20 @@ fn new_bar(s: &Rc<Shared>, connector: &str, gmon: &gdk::Monitor) -> Rc<Bar> {
     window.set_size_request(-1, height);
     let center = gtk::CenterBox::new();
     center.add_css_class("bar-sections");
-    let boxes = ["bar-left", "bar-center", "bar-right"].map(|c| {
+    let boxes = ["bar-left", "bar-center-begin", "bar-center", "bar-center-end", "bar-right"].map(|c| {
         let b = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         b.add_css_class(c);
         b.set_valign(gtk::Align::Fill);
         b
     });
+    let center_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    center_wrap.set_valign(gtk::Align::Fill);
+    center_wrap.append(&boxes[1]);
+    center_wrap.append(&boxes[2]);
+    center_wrap.append(&boxes[3]);
     center.set_start_widget(Some(&boxes[0]));
-    center.set_center_widget(Some(&boxes[1]));
-    center.set_end_widget(Some(&boxes[2]));
+    center.set_center_widget(Some(&center_wrap));
+    center.set_end_widget(Some(&boxes[4]));
     window.set_child(Some(&center));
     window.present();
     if std::env::var_os("NYX_BAR_DUMP").is_some() {

@@ -13,7 +13,7 @@ PanelWindow {
     required property var client
     required property var app
     readonly property var bar: app.bar
-    readonly property var mon: (bar.monitors || {})[name] || ({ sections: [[], [], []], items: ({}), hidden: false })
+    readonly property var mon: (bar.monitors || {})[name] || ({ sections: [[], [], [], [], []], items: ({}), hidden: false })
     readonly property var screenObj: Quickshell.screens.find(s => s.name === name) || null
 
     // compact 28, default 32, cozy 36, spacious 40; an exact height sizes the rest.
@@ -65,13 +65,93 @@ PanelWindow {
     // binding, as the sections' widths depend on it.
     property real squeeze: 0
     property var shrinkers: []
+    // Drag-to-reorder state across the 5 sections.
+    readonly property alias sectionsContainer: sections
+    property string dragKey: ""
+    property string dropSection: ""
+    property int dropIndex: -1
+    property real dropX: -1
+
+    function sectionItem(secName) {
+        switch (secName) {
+        case "left": return startSec;
+        case "center-begin": return centerBeginSec;
+        case "center": return centerSec;
+        case "center-end": return centerEndSec;
+        case "right": return endSec;
+        default: return endSec;
+        }
+    }
+
+    function beginDrag(key) {
+        dragKey = key;
+        dropSection = "";
+        dropIndex = -1;
+        dropX = -1;
+    }
+
+    function updateDrag(sectionsX) {
+        if (!dragKey) return;
+        const order = ["left", "center-begin", "center", "center-end", "right"];
+        let bestSec = "right";
+        let bestDist = 1e9;
+        for (const s of order) {
+            const it = sectionItem(s);
+            const cx = it.x + it.width / 2;
+            const d = sectionsX < it.x ? it.x - sectionsX : sectionsX > it.x + it.width ? sectionsX - (it.x + it.width) : 0;
+            if (d < bestDist || (d === bestDist && Math.abs(sectionsX - cx) < 40)) {
+                bestDist = d;
+                bestSec = s;
+            }
+        }
+        const sec = sectionItem(bestSec);
+        let idx = sec.slots.length;
+        let indicatorX = sec.x + sec.width;
+        let visibleIdx = 0;
+        for (let i = 0; i < sec.children.length; i++) {
+            const ch = sec.children[i];
+            if (!ch || !ch.visible || ch.width <= 0) continue;
+            const chX = sec.x + ch.x;
+            const mid = chX + ch.width / 2;
+            if (sectionsX < mid) {
+                idx = visibleIdx;
+                indicatorX = chX - 3;
+                break;
+            }
+            visibleIdx++;
+        }
+        dropSection = bestSec;
+        dropIndex = idx;
+        dropX = Math.max(4, Math.min(sections.width - 4, indicatorX));
+    }
+
+    function finishDrag() {
+        const key = dragKey;
+        const sec = dropSection;
+        const idx = dropIndex;
+        dragKey = "";
+        dropSection = "";
+        dropIndex = -1;
+        dropX = -1;
+        if (key && sec) {
+            win.client.request("MoveItem", { monitor: win.name, key: key, section: sec, index: idx });
+        }
+    }
+
+    function cancelDrag() {
+        dragKey = "";
+        dropSection = "";
+        dropIndex = -1;
+        dropX = -1;
+    }
+
     function fit() {
         let spare = 0;
         for (const it of shrinkers)
             if (it.visible && it.shownOnBar)
                 spare += it.spare;
         const taken = spare * squeeze;
-        const natural = startSec.width + centerSec.width + endSec.width + taken + 2 * centerSec.gap;
+        const natural = startSec.width + centerBeginSec.width + centerSec.width + centerEndSec.width + endSec.width + taken + 4 * centerSec.gap;
         const over = Math.max(0, natural - sections.width);
         const next = spare > 0 ? Math.min(1, over / spare) : 0;
         if (Math.abs(next - squeeze) > 0.002)
@@ -202,20 +282,44 @@ PanelWindow {
         }
         Section {
             w: win
-            id: centerSec
-            // Centred, as GTK's CenterBox does, until a side needs the room; then it
-            // moves aside.
-            readonly property real gap: 12
-            x: Math.max(startSec.width + gap, Math.min((parent.width - width) / 2, endSec.x - gap - width))
+            id: centerBeginSec
+            x: centerSec.x - (width > 0 ? centerSec.gap + width : 0)
             slots: win.mon.sections[1] || []
+            onWidthChanged: win.refit()
+        }
+        Section {
+            w: win
+            id: centerSec
+            // Centred on exact screen center, flanked by centerBegin and centerEnd.
+            readonly property real gap: 10
+            readonly property real minX: startSec.width + (centerBeginSec.width > 0 ? centerBeginSec.width + gap : 0) + gap
+            readonly property real maxX: endSec.x - gap - width - (centerEndSec.width > 0 ? centerEndSec.width + gap : 0)
+            x: Math.max(minX, Math.min((parent.width - width) / 2, maxX))
+            slots: win.mon.sections[2] || []
+            onWidthChanged: win.refit()
+        }
+        Section {
+            w: win
+            id: centerEndSec
+            x: centerSec.x + centerSec.width + (width > 0 ? centerSec.gap : 0)
+            slots: win.mon.sections[3] || []
             onWidthChanged: win.refit()
         }
         Section {
             w: win
             id: endSec
             anchors.right: parent.right
-            slots: win.mon.sections[2] || []
+            slots: win.mon.sections[4] || []
             onWidthChanged: win.refit()
+        }
+        Rectangle {
+            visible: win.dragKey !== "" && win.dropX >= 0
+            x: win.dropX
+            anchors.verticalCenter: parent.verticalCenter
+            width: 3
+            height: win.size.item
+            radius: 2
+            color: Style.accent
         }
     }
 }

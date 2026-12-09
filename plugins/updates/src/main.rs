@@ -1,7 +1,6 @@
 //! Nyx Bar updates: a package icon and how many updates are waiting, hidden when there
-//! are none. The popover lists them (old and new versions) with Update, which runs the
-//! system's updater in a terminal. On Arch, from `checkupdates` every hour (or the
-//! `interval` setting); elsewhere (NixOS updates through `nyx update`) it stays hidden.
+//! are none. On NyxOS it reads `$XDG_CACHE_HOME/nyx/update-status.json` (and refreshes
+//! via `nyx-system update status --json`); on Arch it runs `checkupdates`.
 
 use nyx_plugin_sdk::protocol::EventKind;
 use nyx_plugin_sdk::view::*;
@@ -30,7 +29,68 @@ fn parse(out: &str) -> Vec<Update> {
         .collect()
 }
 
-fn check() -> Option<Vec<Update>> {
+fn nyxos_cache_path() -> std::path::PathBuf {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"));
+    cache.join("nyx/update-status.json")
+}
+
+fn parse_nyxos_json(text: &str) -> Option<Vec<Update>> {
+    let val: Value = serde_json::from_str(text).ok()?;
+    let targets = val.get("targets")?.as_array()?;
+    let out = targets
+        .iter()
+        .filter_map(|t| {
+            let avail = t.get("available").and_then(Value::as_str)?.trim();
+            if avail.is_empty() {
+                return None;
+            }
+            let installed = t.get("installed").and_then(Value::as_str).unwrap_or("-").trim();
+            if installed == avail {
+                return None;
+            }
+            let name = t
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| t.get("id").and_then(Value::as_str))?;
+            Some(Update {
+                name: name.to_owned(),
+                old: if installed.is_empty() { "-".into() } else { installed.to_owned() },
+                new: avail.to_owned(),
+            })
+        })
+        .collect();
+    Some(out)
+}
+
+fn check_nyxos(force_probe: bool) -> Option<Vec<Update>> {
+    let nyxos = have("nyx-system");
+    let cache_path = nyxos_cache_path();
+    if force_probe && nyxos
+        && let Ok(out) = std::process::Command::new("nyx-system")
+            .args(["update", "status", "--json"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        && out.status.success()
+        && let Some(parsed) = parse_nyxos_json(&String::from_utf8_lossy(&out.stdout))
+    {
+        return Some(parsed);
+    }
+    if let Ok(text) = std::fs::read_to_string(&cache_path)
+        && let Some(parsed) = parse_nyxos_json(&text)
+    {
+        return Some(parsed);
+    }
+    nyxos.then(Vec::new)
+}
+
+fn check(force_probe: bool) -> Option<Vec<Update>> {
+    if let Some(nyxos_updates) = check_nyxos(force_probe) {
+        return Some(nyxos_updates);
+    }
     if !have("checkupdates") {
         return None;
     }
@@ -48,6 +108,10 @@ fn command(st: &Value) -> Vec<String> {
         st.get("command").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default();
     if !set.is_empty() {
         set
+    } else if have("nyx-store") {
+        vec!["nyx-store".into()]
+    } else if have("nyx-system") {
+        vec!["xdg-terminal-exec".into(), "nyx".into(), "update".into()]
     } else if have("omarchy-update") {
         vec!["omarchy-launch-floating-terminal-with-presentation".into(), "omarchy-update".into()]
     } else {
@@ -95,12 +159,13 @@ fn main() {
     let mut cmd = command(plugin.settings());
     let every = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(plugin.setting_i64("interval", 60).clamp(5, 24 * 60) as u64));
     let send = plugin.data();
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
     let ev = every.clone();
     std::thread::spawn(move || {
+        let mut force_probe = false;
         loop {
-            send(check());
-            let _ = rx.recv_timeout(Duration::from_secs(ev.load(std::sync::atomic::Ordering::Relaxed) * 60));
+            send(check(force_probe));
+            force_probe = rx.recv_timeout(Duration::from_secs(ev.load(std::sync::atomic::Ordering::Relaxed) * 60)).unwrap_or(false);
         }
     });
     plugin.item(item(ITEM).hidden(true));
@@ -116,11 +181,19 @@ fn main() {
             }
             Input::Settings(st) => {
                 cmd = command(&st);
-                every.store(st.get("interval").and_then(|v| v.as_i64()).unwrap_or(60).clamp(5, 24 * 60) as u64, std::sync::atomic::Ordering::Relaxed);
+                let next_interval = st
+                    .get("interval")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(60)
+                    .clamp(5, 24 * 60) as u64;
+                let prev = every.swap(next_interval, std::sync::atomic::Ordering::Relaxed);
+                if next_interval != prev {
+                    let _ = tx.send(false);
+                }
             }
             Input::Event(e) if e.kind == EventKind::Action => match e.control.as_deref() {
                 Some("refresh") => {
-                    let _ = tx.send(());
+                    let _ = tx.send(true);
                 }
                 Some("update") => {
                     let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
@@ -144,5 +217,21 @@ mod tests {
         assert_eq!(u.len(), 2);
         assert_eq!(u[0], Update { name: "linux".into(), old: "6.17.1-1".into(), new: "6.17.2-1".into() });
         assert!(!bar_item(&[]).visible);
+    }
+
+    #[test]
+    fn parses_nyxos_cache() {
+        let json = r#"{
+            "time": 1790000000,
+            "targets": [
+                {"id": "system", "name": "NyxOS", "installed": "26.05.1", "available": "26.05.2"},
+                {"id": "firefox", "name": "Firefox", "installed": "133.0", "available": "133.0"},
+                {"id": "fw", "name": "UEFI", "installed": null, "available": "1.2.3"}
+            ]
+        }"#;
+        let u = parse_nyxos_json(json).unwrap();
+        assert_eq!(u.len(), 2);
+        assert_eq!(u[0], Update { name: "NyxOS".into(), old: "26.05.1".into(), new: "26.05.2".into() });
+        assert_eq!(u[1], Update { name: "UEFI".into(), old: "-".into(), new: "1.2.3".into() });
     }
 }

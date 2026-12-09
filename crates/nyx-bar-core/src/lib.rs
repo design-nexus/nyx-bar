@@ -7,6 +7,9 @@
 //!   kept in the layout's pill groups.
 //! - [`should_hide`]: hide on a monitor showing a true-fullscreen window.
 
+pub mod custom;
+pub mod layout_edit;
+
 use nyx_desktop::{Desktop, Monitor};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -45,8 +48,12 @@ pub const DOMAIN: nyx_config::Domain = nyx_config::Domain { name: "bar", version
 pub struct Sections {
     #[serde(default)]
     pub left: Option<Vec<Entry>>,
+    #[serde(default, rename = "center-begin", alias = "center_begin", alias = "centerBegin")]
+    pub center_begin: Option<Vec<Entry>>,
     #[serde(default)]
     pub center: Option<Vec<Entry>>,
+    #[serde(default, rename = "center-end", alias = "center_end", alias = "centerEnd")]
+    pub center_end: Option<Vec<Entry>>,
     #[serde(default)]
     pub right: Option<Vec<Entry>>,
 }
@@ -72,6 +79,9 @@ pub struct Config {
     /// Settings per plugin; `limits` inside is the plugin's limits.
     #[serde(default)]
     pub plugins: BTreeMap<String, toml::Table>,
+    /// Custom user modules (`[custom.<id>]` with `type = "command"` or `"qml"`).
+    #[serde(default)]
+    pub custom: BTreeMap<String, custom::CustomModule>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -140,14 +150,16 @@ impl Config {
     }
 
     /// The layout for one monitor: a section the monitor sets replaces the main one.
-    pub fn sections_for(&self, monitor: &Monitor) -> [Vec<Entry>; 3] {
+    pub fn sections_for(&self, monitor: &Monitor) -> [Vec<Entry>; 5] {
         let m = self.monitors.get(&monitor.stable_id()).or_else(|| self.monitors.get(&monitor.name));
         let pick = |own: Option<&Option<Vec<Entry>>>, main: &Option<Vec<Entry>>| {
             own.and_then(|o| o.clone()).or_else(|| main.clone()).unwrap_or_default()
         };
         [
             pick(m.map(|m| &m.sections.left), &self.sections.left),
+            pick(m.map(|m| &m.sections.center_begin), &self.sections.center_begin),
             pick(m.map(|m| &m.sections.center), &self.sections.center),
+            pick(m.map(|m| &m.sections.center_end), &self.sections.center_end),
             pick(m.map(|m| &m.sections.right), &self.sections.right),
         ]
     }
@@ -243,7 +255,13 @@ pub fn layout_json(layers: &nyx_config::Layers, plugins: &[nyx_plugin::Plugin], 
     use nyx_plugin::Kind;
     let config = Config::load_layered(layers).unwrap_or_default();
     let user = layers.read(nyx_config::Layer::User, DOMAIN.name).unwrap_or_default();
-    let sections = [&config.sections.left, &config.sections.center, &config.sections.right];
+    let sections = [
+        &config.sections.left,
+        &config.sections.center_begin,
+        &config.sections.center,
+        &config.sections.center_end,
+        &config.sections.right,
+    ];
     let placed: Vec<String> = sections.iter().filter_map(|s| s.as_ref()).flatten().flat_map(|e| match e {
         Entry::One(s) => vec![s.clone()],
         Entry::Group(g) => g.clone(),
@@ -282,9 +300,24 @@ pub fn layout_json(layers: &nyx_config::Layers, plugins: &[nyx_plugin::Plugin], 
             }
         }
     }
+    for (id, module) in &config.custom {
+        let entry = format!("custom.{id}");
+        names.insert(entry.clone(), id.clone().into());
+        descriptions.insert(entry.clone(), format!("Custom {} module", module.kind).into());
+        on.push(serde_json::Value::from(entry.clone()));
+        if !placed.contains(&entry) {
+            unplaced.push(entry);
+        }
+    }
     let section = |s: &Option<Vec<Entry>>| -> serde_json::Value { s.iter().flatten().map(entry_json).collect::<Vec<_>>().into() };
     serde_json::json!({
-        "sections": { "left": section(sections[0]), "center": section(sections[1]), "right": section(sections[2]) },
+        "sections": {
+            "left": section(sections[0]),
+            "center-begin": section(sections[1]),
+            "center": section(sections[2]),
+            "center-end": section(sections[3]),
+            "right": section(sections[4]),
+        },
         "user_sets_layout": SECTIONS.iter().any(|s| user.contains_key(*s)),
         "names": names,
         "descriptions": descriptions,
@@ -304,7 +337,7 @@ pub struct Shown {
     pub section: String,
 }
 
-pub const SECTIONS: [&str; 3] = ["left", "center", "right"];
+pub const SECTIONS: [&str; 5] = ["left", "center-begin", "center", "center-end", "right"];
 
 /// The entry standing for whatever the layout doesn't place.
 pub const OTHERS: &str = "*";
@@ -325,13 +358,17 @@ pub enum Slot {
 /// `plugin/x` the items with that id or of that part; a group's entries share a pill);
 /// items no entry takes go to the end of their plugin's section. Groups with nothing to
 /// show are left out, as are dividers with nothing before or after them.
-pub fn arrange(sections: &[Vec<Entry>; 3], shown: &[Shown]) -> [Vec<Slot>; 3] {
-    let mut out: [Vec<Slot>; 3] = Default::default();
+pub fn arrange(sections: &[Vec<Entry>; 5], shown: &[Shown]) -> [Vec<Slot>; 5] {
+    let mut out: [Vec<Slot>; 5] = Default::default();
     let mut placed = vec![false; shown.len()];
     let take = |e: &str, placed: &mut Vec<bool>| -> Vec<Placed> {
-        let (plugin, sub) = match e.split_once('/') {
-            Some((p, s)) => (p, Some(s)),
-            None => (e, None),
+        let (plugin, sub) = if let Some(cid) = e.strip_prefix("custom.") {
+            ("custom", Some(cid))
+        } else {
+            match e.split_once('/') {
+                Some((p, s)) => (p, Some(s)),
+                None => (e, None),
+            }
         };
         let mut got = vec![];
         for (i, s) in shown.iter().enumerate() {
@@ -343,7 +380,7 @@ pub fn arrange(sections: &[Vec<Entry>; 3], shown: &[Shown]) -> [Vec<Slot>; 3] {
         got
     };
     // Where a section's `"*"` stands: what the layout doesn't place goes there.
-    let mut anchors: [Option<usize>; 3] = [None; 3];
+    let mut anchors: [Option<usize>; 5] = [None; 5];
     for (si, entries) in sections.iter().enumerate() {
         for e in entries {
             match e {
@@ -363,10 +400,10 @@ pub fn arrange(sections: &[Vec<Entry>; 3], shown: &[Shown]) -> [Vec<Slot>; 3] {
     // one, on the side nearer the middle, so the default items keep the screen's edges
     // (the right section's extras go before them, the others' after).
     // Each plugin's unplaced items share a pill of their own, as the default items do.
-    let mut extra: [Vec<Slot>; 3] = Default::default();
+    let mut extra: [Vec<Slot>; 5] = Default::default();
     for (i, s) in shown.iter().enumerate() {
         if !placed[i] {
-            let si = SECTIONS.iter().position(|x| *x == s.section).unwrap_or(2);
+            let si = SECTIONS.iter().position(|x| *x == s.section).unwrap_or(4);
             let item = (s.plugin.clone(), s.item.clone());
             match extra[si].last_mut() {
                 Some(Slot::Group(g)) if g[0].0 == s.plugin => g.push(item),
@@ -375,7 +412,7 @@ pub fn arrange(sections: &[Vec<Entry>; 3], shown: &[Shown]) -> [Vec<Slot>; 3] {
         }
     }
     for (si, slots) in extra.into_iter().enumerate() {
-        let at = anchors[si].unwrap_or(if si == 2 { 0 } else { out[si].len() });
+        let at = anchors[si].unwrap_or(if si == 4 { 0 } else { out[si].len() });
         out[si].splice(at..at, slots);
     }
     for slots in out.iter_mut() {
@@ -503,9 +540,11 @@ mod tests {
         assert_eq!(c.height(), 32);
         assert_eq!(c.size_name(), "default");
         let m = mon("DP-1", 1);
-        let [l, c2, r] = c.sections_for(&m);
+        let [l, cb, c2, ce, r] = c.sections_for(&m);
         assert_eq!(l[0], Entry::Group(vec!["nyx.launcher".into(), "nyx.workspaces".into()]));
+        assert!(cb.is_empty());
         assert_eq!(c2, vec![Entry::Group(vec!["nyx.clock".into()])]);
+        assert!(ce.is_empty());
         assert!(r.contains(&Entry::Group(vec!["nyx.system".into()])));
         assert!(c.enabled_on(&m));
         assert!(!c.enabled_on(&mon("HEADLESS-2", 1)));
@@ -525,9 +564,9 @@ mod tests {
     fn monitors_override_sections() {
         let c: Config = toml::from_str("right = [\"a\"]\n[monitors.\"HDMI-A-1\"]\nright = [\"b\"]\nenabled = true\n[monitors.\"HEADLESS-1\"]\n").unwrap();
         let hdmi = mon("HDMI-A-1", 1);
-        assert_eq!(c.sections_for(&hdmi)[2], e(&["b"]));
+        assert_eq!(c.sections_for(&hdmi)[4], e(&["b"]));
         let other = mon("DP-1", 1);
-        assert_eq!(c.sections_for(&other)[2], e(&["a"]));
+        assert_eq!(c.sections_for(&other)[4], e(&["a"]));
         assert!(c.enabled_on(&mon("HEADLESS-1", 1)));
     }
 
@@ -553,7 +592,7 @@ mod tests {
 
     #[test]
     fn arranging() {
-        let sections = [e(&["ws"]), vec![], e(&["sys/volume", "clock", "sys"])];
+        let sections = [e(&["ws"]), vec![], vec![], vec![], e(&["sys/volume", "clock", "sys"])];
         let items = vec![
             shown("sys", "network", "network", "right"),
             shown("sys", "volume", "volume", "right"),
@@ -562,12 +601,12 @@ mod tests {
             shown("acme.ping", "ping", "main", "left"),
             shown("tray", "tray-1", "main", "right"),
         ];
-        let [l, c, r] = arrange(&sections, &items);
+        let [l, _cb, c, _ce, r] = arrange(&sections, &items);
         assert_eq!(names(&l), vec!["ws/workspaces", "[acme.ping/ping]"], "what isn't placed has a pill of its own");
         assert!(c.is_empty());
         assert_eq!(names(&r), vec!["[tray/tray-1]", "sys/volume", "clock/time", "sys/network"], "what isn't placed goes before the placed items");
 
-        let sections = [e(&["ws"]), vec![], e(&["media", "*", "weather", "sys"])];
+        let sections = [e(&["ws"]), vec![], vec![], vec![], e(&["media", "*", "weather", "sys"])];
         let items = vec![
             shown("sys", "volume", "volume", "right"),
             shown("weather", "now", "main", "right"),
@@ -576,16 +615,31 @@ mod tests {
             shown("ws", "workspaces", "main", "left"),
             shown("acme.ping", "ping", "main", "left"),
         ];
-        let [l, _, r] = arrange(&sections, &items);
+        let [l, _, _, _, r] = arrange(&sections, &items);
         assert_eq!(names(&r), vec!["media/media", "[ai/hub]", "weather/now", "sys/volume"], "at the \"*\"");
         assert_eq!(names(&l), vec!["ws/workspaces", "[acme.ping/ping]"], "no \"*\" on the left: after the placed items");
+
+        let sections = [vec![], e(&["media"]), e(&["clock"]), e(&["indicators"]), e(&["custom.vpn"])];
+        let items = vec![
+            shown("media", "media", "main", "center-begin"),
+            shown("clock", "time", "main", "center"),
+            shown("indicators", "indicators", "main", "center-end"),
+            shown("custom", "vpn", "custom.vpn", "right"),
+        ];
+        let [_l, cb, c, ce, r] = arrange(&sections, &items);
+        assert_eq!(names(&cb), vec!["media/media"]);
+        assert_eq!(names(&c), vec!["clock/time"]);
+        assert_eq!(names(&ce), vec!["indicators/indicators"]);
+        assert_eq!(names(&r), vec!["custom/vpn"]);
     }
 
     #[test]
     fn arranging_groups_and_dividers() {
-        let sections: [Vec<Entry>; 3] = [
+        let sections: [Vec<Entry>; 5] = [
             toml::from_str::<Sections>("left = [\"|\", [\"launcher\", \"ws\"], \"|\", \"|\", \"win\", \"|\"]").unwrap().left.unwrap(),
+            vec![],
             toml::from_str::<Sections>("center = [[\"gone\"], \"|\"]").unwrap().center.unwrap(),
+            vec![],
             toml::from_str::<Sections>("right = [[\"sys\"], [\"weather\", \"stats\"]]").unwrap().right.unwrap(),
         ];
         let items = vec![
@@ -595,7 +649,7 @@ mod tests {
             shown("sys", "battery", "battery", "right"),
             shown("stats", "cpu", "main", "right"),
         ];
-        let [l, c, r] = arrange(&sections, &items);
+        let [l, _cb, c, _ce, r] = arrange(&sections, &items);
         assert_eq!(names(&l), vec!["[ws/workspaces]", "|", "win/title"], "launcher isn't running; stray dividers go");
         assert!(c.is_empty(), "an empty group goes: {c:?}");
         assert_eq!(names(&r), vec!["[sys/network sys/battery]", "[stats/cpu]"]);

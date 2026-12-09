@@ -21,6 +21,7 @@ members = [
     "plugins/keyboard",
     "plugins/updates",
     "plugins/keepawake",
+    "plugins/indicators",
 ]
 
 [workspace.package]

@@ -43,7 +43,7 @@ if ! command -v cargo >/dev/null; then
 fi
 
 say "Building Nyx Bar and its plugins (a few minutes the first time)"
-plugins=(workspaces clock weather system stats panels media tray launcher window privacy recording keyboard updates keepawake)
+plugins=(workspaces clock weather system stats panels media tray launcher window privacy recording keyboard updates keepawake indicators)
 pkgs=(-p nyx-bar -p nyx-bar-backend -p nyx-plugin-cli)
 for p in "${plugins[@]}"; do pkgs+=(-p "nyx-bar-$p"); done
 (cd "$src" && cargo build --release --locked "${pkgs[@]}")

@@ -32,11 +32,17 @@ fn awake() -> bool {
     if omarchy() { indicator().exists() } else { quiet(&["systemctl", "--user", "is-active", "--quiet", UNIT]) }
 }
 
+fn has_installed_unit() -> bool {
+    quiet(&["systemctl", "--user", "cat", UNIT])
+}
+
 fn toggle(on: bool) {
     if omarchy() {
         quiet(&["omarchy-toggle-idle", "toggle"]);
     } else if on {
         quiet(&["systemctl", "--user", "stop", UNIT]);
+    } else if has_installed_unit() {
+        quiet(&["systemctl", "--user", "start", UNIT]);
     } else {
         quiet(&[
             "systemd-run",

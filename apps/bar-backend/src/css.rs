@@ -173,13 +173,11 @@ fn compound(s: &str) -> Option<Compound> {
         } else if let Some(r) = rest.strip_prefix(":hover") {
             hover = true;
             rest = r;
-        } else if let Some(r) = rest.strip_prefix(":not(.") {
+        } else {
+            let r = rest.strip_prefix(":not(.")?;
             let (c, r) = ident(r);
             not.push(c.to_string());
             rest = r.strip_prefix(')')?;
-        } else {
-            // :first-child, :focus-visible, block internals: not for QML.
-            return None;
         }
     }
     let spec = classes.len() + not.len() + hover as usize + kind.is_some() as usize + root as usize;

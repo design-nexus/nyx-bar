@@ -74,6 +74,15 @@ fn handle(s: &std::rc::Rc<host::Shared>, req: nyx_ui_link::Request) {
             host::send_event(s, &plugin, &item, &monitor, EventKind::PopoverClose, None, None, None, None, None);
             json!({})
         }
+        "MoveItem" => {
+            let key = str_of("key");
+            let section = str_of("section");
+            let index = b.get("index").and_then(Value::as_u64).map(|n| n as usize);
+            match host::move_item(s, &monitor, &key, &section, index) {
+                Ok(()) => json!({}),
+                Err(e) => return req.err("move_failed", e),
+            }
+        }
         _ => {
             let op = req.op.clone();
             return req.err("unknown_op", op);

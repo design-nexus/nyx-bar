@@ -1,0 +1,23 @@
+id = "nyx.indicators"
+name = "Indicators"
+version = "0.1.0"
+author = "Design Nexus"
+license = "MIT"
+description = "Active-only state indicators for night light, remote sessions, Do Not Disturb, keep awake, and screen recording."
+api_version = 1
+kinds = ["bar"]
+exec = ["nyx-bar-indicators"]
+
+[bar]
+mode = "stream"
+section = "center-end"
+
+[[bar.items]]
+id = "indicators"
+name = "Indicators"
+description = "Shown when any configured state indicator is active (or always when always_show = true)."
+default = true
+
+[settings]
+items = ["night-light", "remote-session", "dnd", "keep-awake", "recording"]
+always_show = false

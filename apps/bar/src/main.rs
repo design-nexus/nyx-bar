@@ -40,8 +40,12 @@ fn wants_gpu() -> bool {
 }
 
 fn main() -> std::process::ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = handle_layout_cli(&raw_args) {
+        return code;
+    }
     let mut only = std::env::var("NYX_BAR_ONLY").ok().filter(|s| !s.is_empty());
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--only" => only = args.next(),
@@ -92,7 +96,10 @@ fn main() -> std::process::ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: nyx-bar [--only <output>] [--layout-json] [--ui [qml|gtk]] [--focus]\n\n\
+                    "Usage: nyx-bar [--only <output>] [--layout-json] [--ui [qml|gtk]] [--focus]\n\
+                           nyx-bar move <ENTRY> <SECTION> [--index N | --before E | --after E] [--monitor M]\n\
+                           nyx-bar set <KEY> <VALUE>\n\
+                           nyx-bar reset-layout\n\n\
                      Runs the bar (normally as the nyx-bar user service).\n\
                      --only          show the bar on this output only (e.g. HEADLESS-1), as a test copy\n\
                      --layout-json   print the layout in use, its entries' names and what it doesn't place\n\
@@ -134,4 +141,85 @@ fn main() -> std::process::ExitCode {
     });
     let code = app.run_with_args::<&str>(&[]);
     std::process::ExitCode::from(code.get())
+}
+
+fn handle_layout_cli(raw: &[String]) -> Option<std::process::ExitCode> {
+    let args: Vec<&str> = raw.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["move", entry, section, rest @ ..] => {
+            let mut index = None;
+            let mut before = None;
+            let mut after = None;
+            let mut monitor = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--index" if i + 1 < rest.len() => {
+                        match rest[i + 1].parse::<usize>() {
+                            Ok(n) => index = Some(n),
+                            Err(_) => {
+                                eprintln!("nyx-bar move: invalid --index");
+                                return Some(std::process::ExitCode::from(2));
+                            }
+                        }
+                        i += 2;
+                    }
+                    "--before" if i + 1 < rest.len() => {
+                        before = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--after" if i + 1 < rest.len() => {
+                        after = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--monitor" if i + 1 < rest.len() => {
+                        monitor = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("nyx-bar move: unknown option {other}");
+                        return Some(std::process::ExitCode::from(2));
+                    }
+                }
+            }
+            let res = nyx_bar_core::layout_edit::move_entry(
+                &nyx_bar_core::Config::path(),
+                &nyx_config::Layers::standard(),
+                entry,
+                section,
+                index,
+                before,
+                after,
+                monitor,
+            );
+            Some(match res {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("nyx-bar move: {e:#}");
+                    std::process::ExitCode::FAILURE
+                }
+            })
+        }
+        ["set", key, value] => {
+            let res = nyx_bar_core::layout_edit::set_option(&nyx_bar_core::Config::path(), key, value);
+            Some(match res {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("nyx-bar set: {e:#}");
+                    std::process::ExitCode::FAILURE
+                }
+            })
+        }
+        ["reset-layout"] => {
+            let res = nyx_bar_core::layout_edit::reset_layout(&nyx_bar_core::Config::path());
+            Some(match res {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("nyx-bar reset-layout: {e:#}");
+                    std::process::ExitCode::FAILURE
+                }
+            })
+        }
+        _ => None,
+    }
 }

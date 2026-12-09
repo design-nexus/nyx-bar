@@ -10,9 +10,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+type SeenEntry = (Option<std::time::SystemTime>, Option<String>);
+
 thread_local! {
-    /// Source → the glyph alone as PNG base64, or None for a picture in colour.
-    static SEEN: RefCell<HashMap<String, Option<String>>> = RefCell::new(HashMap::new());
+    /// Source → (mtime, the glyph alone as PNG base64 or None for a picture in colour).
+    static SEEN: RefCell<HashMap<String, SeenEntry>> = RefCell::new(HashMap::new());
+}
+
+fn source_mtime(source: &str) -> Option<std::time::SystemTime> {
+    let file = match source.strip_prefix("path:") {
+        Some(p) => PathBuf::from(p),
+        None => find_icon(source.strip_prefix("name:")?)?,
+    };
+    std::fs::metadata(&file).and_then(|m| m.modified()).ok()
 }
 
 /// Replace every such node in a view (as sent to QML) with its glyph, marked `mono`.
@@ -40,12 +50,20 @@ pub fn mark(v: &mut Value) {
         _ => None,
     };
     let Some(source) = source else { return };
+    let mtime = source_mtime(&source);
     let glyph = SEEN.with(|s| {
         let mut s = s.borrow_mut();
+        if let Some((cached_mtime, cached_glyph)) = s.get(&source)
+            && *cached_mtime == mtime
+        {
+            return cached_glyph.clone();
+        }
         if s.len() > 256 {
             s.clear();
         }
-        s.entry(source.clone()).or_insert_with(|| load(&source).and_then(|p| glyph(&p))).clone()
+        let next = load(&source).and_then(|p| glyph(&p));
+        s.insert(source.clone(), (mtime, next.clone()));
+        next
     });
     let (Some(data), Some(o)) = (glyph, v.as_object_mut()) else { return };
     if kind == "icon" {

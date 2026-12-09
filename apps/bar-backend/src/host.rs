@@ -78,6 +78,8 @@ pub struct Shared {
     monitors: RefCell<Vec<gio::FileMonitor>>,
     plugin_monitors: RefCell<HashMap<String, gio::FileMonitor>>,
     changed_plugins: RefCell<HashSet<String>>,
+    custom_items: RefCell<HashMap<String, Value>>,
+    custom_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 pub fn debug(f: impl FnOnce() -> String) {
@@ -120,6 +122,8 @@ pub fn start(link: nyx_ui_link::Link, only: Option<String>) -> Rc<Shared> {
         monitors: RefCell::default(),
         plugin_monitors: RefCell::default(),
         changed_plugins: RefCell::default(),
+        custom_items: RefCell::default(),
+        custom_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     });
     host::reap_stale(s.host_name());
 
@@ -143,6 +147,7 @@ pub fn start(link: nyx_ui_link::Link, only: Option<String>) -> Rc<Shared> {
     watch_files(&s);
     follow_theme(&s);
     sync_plugins(&s);
+    sync_custom(&s);
     s
 }
 
@@ -213,6 +218,7 @@ fn watch_files(s: &Rc<Shared>) {
                 Ok(c) => {
                     *s.config.borrow_mut() = c;
                     schedule_sync(&s);
+                    sync_custom(&s);
                     update_hiding(&s);
                     publish(&s);
                 }
@@ -834,7 +840,25 @@ pub fn state_json(s: &Shared) -> Value {
                 }
             }
         }
-        let arranged = arrange(&sections, &shown);
+        // Also place configured custom modules into `shown` and `items`.
+        let mut custom_shown = shown;
+        {
+            let custom = s.custom_items.borrow();
+            let cfg_custom = &config.custom;
+            for cid in cfg_custom.keys() {
+                let entry_id = format!("custom.{cid}");
+                if let Some(item_val) = custom.get(cid) {
+                    custom_shown.push(Shown {
+                        plugin: "custom".into(),
+                        item: cid.clone(),
+                        part: entry_id,
+                        section: "right".into(),
+                    });
+                    items.insert(key("custom", cid), item_val.clone());
+                }
+            }
+        }
+        let arranged = arrange(&sections, &custom_shown);
         let sections: Vec<Value> = arranged.iter().map(|list| Value::Array(list.iter().map(slot_json).collect())).collect();
         monitors.insert(m.name.clone(), json!({
             "name": m.name,
@@ -895,6 +919,19 @@ pub fn send_event(
 /// A click on an item: its command if it has one for that button, else the plugin hears
 /// it. The interface opens the popover or menu itself (and says so with `PopoverOpened`).
 pub fn click(s: &Shared, plugin: &str, item: &str, connector: &str, button: u32, anchor: Option<Anchor>) -> &'static str {
+    if plugin == "custom" {
+        let cmd = s.config.borrow().custom.get(item).and_then(|m| match button {
+            1 => (!m.on_click.is_empty()).then(|| m.on_click.clone()),
+            2 => (!m.on_middle_click.is_empty()).then(|| m.on_middle_click.clone()),
+            3 => (!m.on_right_click.is_empty()).then(|| m.on_right_click.clone()),
+            _ => None,
+        });
+        if let Some(shell_cmd) = cmd {
+            spawn_shell(&shell_cmd);
+            return "command";
+        }
+        return "none";
+    }
     let (cmd, has_popover, has_menu) = {
         let plugins = s.plugins.borrow();
         let Some(r) = plugins.get(plugin) else { return "none" };
@@ -982,5 +1019,237 @@ pub fn anchor_of(monitor: &str, b: &Value) -> Option<Anchor> {
     let a = b.get("anchor")?;
     let n = |k: &str| a.get(k).and_then(Value::as_f64).unwrap_or(0.0).round() as i32;
     Some(Anchor { monitor: monitor.into(), x: n("x"), y: n("y"), width: n("w"), height: n("h"), edge: "top".into() })
+}
+
+fn spawn_shell(cmd: &str) {
+    use std::os::unix::process::CommandExt;
+    let mut c = std::process::Command::new("sh");
+    c.args(["-c", cmd])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    if let Ok(mut child) = c.spawn() {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
+fn custom_command_item(
+    id: &str,
+    module: &nyx_bar_core::custom::CustomModule,
+    out: Option<nyx_bar_core::custom::CommandOutput>,
+    rev: u64,
+) -> Value {
+    let Some(out) = out else {
+        return json!({
+            "plugin": "custom",
+            "item": id,
+            "view": Value::Null,
+            "rev": 0,
+            "tooltip": Value::Null,
+            "visible": false,
+            "open": false,
+            "class": [],
+            "click": [!module.on_click.is_empty(), !module.on_middle_click.is_empty(), !module.on_right_click.is_empty()],
+        });
+    };
+    let mut children = Vec::new();
+    if !module.icon.is_empty() {
+        children.push(json!({ "node": "icon", "name": module.icon, "size": 15 }));
+    }
+    children.push(json!({ "node": "label", "text": out.text }));
+    let view = json!({ "node": "hbox", "spacing": 5, "children": children });
+    let tooltip = out.tooltip.or_else(|| (!module.tooltip.is_empty()).then(|| module.tooltip.clone()));
+    json!({
+        "plugin": "custom",
+        "item": id,
+        "view": view,
+        "rev": rev,
+        "tooltip": tooltip,
+        "visible": true,
+        "open": false,
+        "class": out.classes,
+        "click": [!module.on_click.is_empty(), !module.on_middle_click.is_empty(), !module.on_right_click.is_empty()],
+    })
+}
+
+fn run_custom_command_with_timeout(
+    exec: &str,
+    timeout: Duration,
+    gen_ref: &std::sync::atomic::AtomicU64,
+    generation: u64,
+) -> Option<nyx_bar_core::custom::CommandOutput> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::Ordering;
+
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", exec])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let start = std::time::Instant::now();
+    loop {
+        if gen_ref.load(Ordering::Relaxed) != generation || start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                stdout.by_ref().take(64 * 1024).read_to_end(&mut buf).ok()?;
+                return nyx_bar_core::custom::parse_command_output(&String::from_utf8_lossy(&buf));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn sync_custom(s: &Rc<Shared>) {
+    use std::sync::atomic::Ordering;
+
+    let generation = s.custom_gen.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    s.custom_items.borrow_mut().clear();
+
+    let custom = s.config.borrow().custom.clone();
+    if custom.is_empty() {
+        return;
+    }
+
+    let (tx, rx) = async_channel::unbounded::<(u64, String, Value)>();
+    let ws = Rc::downgrade(s);
+    glib::spawn_future_local(async move {
+        while let Ok((msg_gen, id, val)) = rx.recv().await {
+            let Some(s) = ws.upgrade() else { return };
+            if s.custom_gen.load(Ordering::Relaxed) != msg_gen {
+                return;
+            }
+            s.custom_items.borrow_mut().insert(id, val);
+            publish(&s);
+        }
+    });
+
+    for (id, module) in custom {
+        match module.kind.as_str() {
+            "qml" => {
+                if let Some(path) = nyx_bar_core::custom::resolve_qml_source(&id, &module.source) {
+                    s.custom_items.borrow_mut().insert(
+                        id.clone(),
+                        json!({
+                            "plugin": "custom",
+                            "item": id,
+                            "view": Value::Null,
+                            "qmlSource": format!("file://{}", path.display()),
+                            "settings": module.settings,
+                            "rev": 1,
+                            "tooltip": (!module.tooltip.is_empty()).then_some(module.tooltip),
+                            "visible": true,
+                            "open": false,
+                            "class": [],
+                            "click": [!module.on_click.is_empty(), !module.on_middle_click.is_empty(), !module.on_right_click.is_empty()],
+                        }),
+                    );
+                }
+            }
+            "command" if !module.exec.trim().is_empty() => {
+                let tx = tx.clone();
+                let gen_ref = Arc::clone(&s.custom_gen);
+                let interval = Duration::from_secs(module.clamped_interval());
+                std::thread::spawn(move || {
+                    let mut rev = 0u64;
+                    while gen_ref.load(Ordering::Relaxed) == generation {
+                        let out = run_custom_command_with_timeout(
+                            &module.exec,
+                            Duration::from_secs(10),
+                            &gen_ref,
+                            generation,
+                        );
+                        if gen_ref.load(Ordering::Relaxed) != generation {
+                            break;
+                        }
+                        rev = rev.wrapping_add(1).max(1);
+                        let val = custom_command_item(&id, &module, out, rev);
+                        if tx.send_blocking((generation, id.clone(), val)).is_err() {
+                            break;
+                        }
+                        let slept_until = std::time::Instant::now() + interval;
+                        while std::time::Instant::now() < slept_until {
+                            if gen_ref.load(Ordering::Relaxed) != generation {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn move_item(
+    s: &Rc<Shared>,
+    monitor: &str,
+    key_str: &str,
+    section: &str,
+    index: Option<usize>,
+) -> Result<(), String> {
+    let (plugin, item_id) = key_str
+        .split_once('\t')
+        .ok_or_else(|| format!("invalid item key {key_str:?}"))?;
+    let entry_id = if plugin == "custom" {
+        format!("custom.{item_id}")
+    } else {
+        let plugins = s.plugins.borrow();
+        if let Some(r) = plugins.get(plugin) {
+            let parts = r.plugin.manifest.parts(Kind::Bar);
+            if parts.len() > 1 {
+                let part = r.plugin.manifest.part_of(Kind::Bar, item_id).unwrap_or_else(|| item_id.to_owned());
+                format!("{plugin}/{part}")
+            } else {
+                plugin.to_owned()
+            }
+        } else {
+            plugin.to_owned()
+        }
+    };
+
+    let layers = nyx_config::Layers::standard();
+    let monitor_opt = (!monitor.is_empty()
+        && (s.desktop.borrow().monitors.len() > 1
+            || s.config.borrow().monitors.contains_key(monitor)))
+        .then_some(monitor);
+    nyx_bar_core::layout_edit::move_entry(
+        &Config::path(),
+        &layers,
+        &entry_id,
+        section,
+        index,
+        None,
+        None,
+        monitor_opt,
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    if let Ok(c) = Config::load_layered(&layers) {
+        *s.config.borrow_mut() = c;
+        schedule_sync(s);
+        sync_custom(s);
+        update_hiding(s);
+        publish(s);
+    }
+    Ok(())
 }
 
