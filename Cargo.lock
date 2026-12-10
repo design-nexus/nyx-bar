@@ -1635,7 +1635,7 @@ dependencies = [
 [[package]]
 name = "nyx-desktop"
 version = "0.1.0"
-source = "git+https://github.com/design-nexus/nyx-core.git?rev=a258c315f056ac649586fdb55e98613056221411#a258c315f056ac649586fdb55e98613056221411"
+source = "git+https://github.com/design-nexus/nyx-core.git?rev=8d3277d#8d3277dbf0035425c0e7a874f7b5e2f1cfa2dcb8"
 dependencies = [
  "anyhow",
  "async-channel",

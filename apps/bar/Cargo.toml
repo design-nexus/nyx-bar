@@ -17,7 +17,7 @@ nyx-config.workspace = true
 gtk.workspace = true
 gtk4-layer-shell.workspace = true
 nyx-bar-core = { path = "../../crates/nyx-bar-core" }
-nyx-desktop = { git = "https://github.com/design-nexus/nyx-core.git", rev = "a258c315f056ac649586fdb55e98613056221411" }
+nyx-desktop = { git = "https://github.com/design-nexus/nyx-core.git", rev = "8d3277d" }
 nyx-plugin.workspace = true
 nyx-plugin-host.workspace = true
 nyx-plugin-protocol.workspace = true
